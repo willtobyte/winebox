@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VM="${WINEBOX_VM:-wine}"
+
+vm_exists() {
+  orbctl list 2>/dev/null | awk '{print $1}' | grep -qx "$VM"
+}
+
+require_orb() {
+  command -v orbctl >/dev/null || { echo "orbctl not found; install OrbStack" >&2; exit 1; }
+}
+
+forward_env() {
+  local out=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      MIMALLOC_*|WINE*|LANG|LC_*) out+=" ${k}=${v}" ;;
+    esac
+  done < <(env)
+  printf '%s' "$out"
+}
+
+cmd_up() {
+  require_orb
+  if vm_exists; then
+    echo "VM '$VM' already exists."
+  else
+    echo "Creating VM '$VM' (amd64 ubuntu under Rosetta) — first boot installs wine, ~15-20 min..."
+    orbctl create -a amd64 --user-data "$DIR/cloud-init.yaml" ubuntu "$VM"
+  fi
+  echo "Waiting for cloud-init to finish..."
+  orb -m "$VM" -u root cloud-init status --wait >/dev/null
+  echo "Ready: $(orb -m "$VM" wine --version 2>&1 | tail -1)"
+}
+
+cmd_run() {
+  require_orb
+  [ $# -ge 1 ] || { echo "usage: winebox run <exe> [args...]" >&2; exit 1; }
+  local exe="$1"; shift
+  [ -f "$exe" ] || { echo "not a file: $exe" >&2; exit 1; }
+  vm_exists || cmd_up
+  local base
+  base="$(basename "$exe")"
+  orbctl push -m "$VM" "$exe" "/tmp/$base"
+  local fwd
+  fwd="$(forward_env)"
+  # shellcheck disable=SC2086
+  exec orb -m "$VM" env $fwd WINEDEBUG="${WINEDEBUG:-fixme-all}" wine "/tmp/$base" "$@"
+}
+
+cmd_down() {
+  require_orb
+  vm_exists || { echo "VM '$VM' not present."; return 0; }
+  orbctl delete -f "$VM"
+}
+
+cmd_status() {
+  require_orb
+  orbctl list 2>/dev/null | awk -v vm="$VM" 'NR==1 || $1==vm'
+  if vm_exists; then
+    orb -m "$VM" wine --version 2>/dev/null || echo "(wine not ready)"
+  else
+    echo "(not provisioned)"
+  fi
+}
+
+cmd_help() {
+  cat <<EOF
+winebox — run Windows binaries on macOS via OrbStack + Wine
+
+usage:
+  winebox up                  provision the VM (idempotent, ~15-20 min first time)
+  winebox run <exe> [args]    push and run a Windows .exe inside the VM
+  winebox status              show VM presence and wine version
+  winebox down                delete the VM
+  winebox help                this message
+
+env:
+  WINEBOX_VM   override VM name (default: wine)
+  WINEDEBUG    forwarded to wine (default: fixme-all)
+  MIMALLOC_*, WINE*, LANG, LC_*   forwarded to the binary via env(1)
+EOF
+}
+
+main() {
+  local sub="${1:-help}"
+  shift || true
+  case "$sub" in
+    up)     cmd_up "$@" ;;
+    run)    cmd_run "$@" ;;
+    down)   cmd_down "$@" ;;
+    status) cmd_status "$@" ;;
+    help|-h|--help) cmd_help ;;
+    *) echo "unknown subcommand: $sub" >&2; cmd_help; exit 1 ;;
+  esac
+}
+
+main "$@"
